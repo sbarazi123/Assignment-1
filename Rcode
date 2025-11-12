@@ -1,0 +1,217 @@
+# ===============================================================
+# Benoit & Dubra (2011) — Entrepreneur Learning Simulation in R
+# Calibrated to 5-year survival = 0.492 (small, mature firms)
+# Produces:
+#   - Parameter printout
+#   - Unlimited restarts simulation summary
+#   - One-restart (stop after 2nd failure) summary
+#   - Pooled age waves (25/35/45/55/65) summaries for both variants
+#   - Optional subgroup: those no longer entrepreneurs at 65 (cap variant)
+#   - A bar chart comparing perceived-skill distributions
+# Saves:
+#   - "distribution_comparison.png"
+#   - CSVs with summary tables (optional; set write_csv <- TRUE)
+# ===============================================================
+
+set.seed(42)
+
+# ----------------------- Calibration ---------------------------
+five_year_survival <- 0.492
+annual_survival    <- five_year_survival^(1/5)
+p_avg              <- 1 - annual_survival
+
+p_high <- 0.5 * p_avg
+p_med  <- p_avg
+p_low  <- 1.5 * p_avg
+
+cat("---- Calibration ----\n")
+cat(sprintf("5-year survival:   %.4f\n", five_year_survival))
+cat(sprintf("Annual survival:   %.6f\n", annual_survival))
+cat(sprintf("Avg annual exit:   %.6f (%.2f%%)\n", p_avg, 100*p_avg))
+cat(sprintf("p_high:            %.6f (%.2f%%)\n", p_high, 100*p_high))
+cat(sprintf("p_med:             %.6f (%.2f%%)\n", p_med,  100*p_med))
+cat(sprintf("p_low:             %.6f (%.2f%%)\n\n", p_low, 100*p_low))
+
+# ----------------------- Helpers -------------------------------
+# Posterior argmax over types given failures (F) and successes (S).
+posterior_argmax <- function(F, S, priors, ps) {
+  # F, S are numeric vectors length N
+  # priors, ps are length-3 vectors: (H, M, L)
+  # returns integer vector in {1,2,3} meaning {high, med, low}
+  logpost_H <- log(priors[1]) + F*log(ps[1]) + S*log1p(-ps[1])
+  logpost_M <- log(priors[2]) + F*log(ps[2]) + S*log1p(-ps[2])
+  logpost_L <- log(priors[3]) + F*log(ps[3]) + S*log1p(-ps[3])
+  m <- pmax(logpost_H, logpost_M, logpost_L)
+  # numeric tie-breaking by first max (like which.max across rows)
+  out <- ifelse(m == logpost_H, 1L,
+                ifelse(m == logpost_M, 2L, 3L))
+  return(out)
+}
+
+# Tidy frequency -> proportions for factor 1:3
+prop123 <- function(x) {
+  tab <- table(factor(x, levels = 1:3))
+  as.numeric(tab) / sum(tab)
+}
+
+# ----------------------- Core settings -------------------------
+N <- 200000L     # population size
+T_years <- 40L   # 25 -> 65
+priors <- c(1/3, 1/3, 1/3)
+ps_vec <- c(p_high, p_med, p_low)
+
+# ----------------------- Simulation A: Unlimited restarts -------
+# Types: 1=high, 2=med, 3=low (for convenience)
+types <- sample(1:3, N, replace = TRUE, prob = c(1/3, 1/3, 1/3))
+p_by_agent <- ps_vec[types]
+
+# Generate failure matrix: N x T
+# Bernoulli with row-specific p
+U <- matrix(runif(N*T_years), nrow = N, ncol = T_years)
+fail_mat <- U < p_by_agent  # logical; R recycles row-wise
+
+F_unl <- rowSums(fail_mat)
+S_unl <- T_years - F_unl
+
+post_choice_unl <- posterior_argmax(F_unl, S_unl, priors, ps_vec)
+share_unl <- prop123(post_choice_unl)  # (High, Med, Low)
+
+cat("---- Unlimited Restarts (Age 65) ----\n")
+cat(sprintf("Perceived High: %.3f  Med: %.3f  Low: %.3f\n\n",
+            share_unl[1], share_unl[2], share_unl[3]))
+
+# ----------------------- Simulation B: One-restart cap ----------
+# Stop learning after 2nd failure. We simulate year by year.
+F_cap <- integer(N)
+S_cap <- integer(N)
+active <- rep(TRUE, N)
+fail_count <- integer(N)
+
+for (t in 1:T_years) {
+  r <- runif(N)
+  this_fail <- (r < p_by_agent) & active
+  this_succ <- (!this_fail) & active
+
+  F_cap <- F_cap + as.integer(this_fail)
+  S_cap <- S_cap + as.integer(this_succ)
+
+  fail_count <- fail_count + as.integer(this_fail)
+  active <- active & (fail_count < 2L)  # inactive once 2 failures reached
+}
+
+post_choice_cap <- posterior_argmax(F_cap, S_cap, priors, ps_vec)
+share_cap <- prop123(post_choice_cap)
+
+cat("---- One-Restart Cap (Age 65) ----\n")
+cat(sprintf("Perceived High: %.3f  Med: %.3f  Low: %.3f\n\n",
+            share_cap[1], share_cap[2], share_cap[3]))
+
+# Subgroup: "no longer entrepreneurs at 65" (i.e., hit 2 failures before end)
+dropped_idx <- which(fail_count >= 2L)
+if (length(dropped_idx) > 0) {
+  drop_post_choice <- posterior_argmax(F_cap[dropped_idx], S_cap[dropped_idx], priors, ps_vec)
+  drop_share <- prop123(drop_post_choice)
+  cat("---- Subgroup: No longer entrepreneurs at 65 (Cap) ----\n")
+  cat(sprintf("Perceived High: %.3f  Med: %.3f  Low: %.3f\n\n",
+              drop_share[1], drop_share[2], drop_share[3]))
+} else {
+  cat("No dropouts under one-restart cap (unexpected with these parameters).\n\n")
+}
+
+# ----------------------- Simulation C: Pooled age waves ----------
+# Cohorts interviewed at ages 25,35,45,55,65 => observed years = 0,10,20,30,40
+obs_years <- c(0L, 10L, 20L, 30L, 40L)
+
+# Helper to compute perceived type from first W years, unlimited
+perceived_from_first_W_unl <- function(W) {
+  if (W == 0L) {
+    # No data -> posterior equals prior; tie-break choose "med" (2) arbitrarily
+    return(rep(2L, N))
+  }
+  # simulate new cohort
+  types_c <- sample(1:3, N, replace = TRUE, prob = c(1/3,1/3,1/3))
+  p_c <- ps_vec[types_c]
+  Uc <- matrix(runif(N*W), nrow = N, ncol = W)
+  fails_W <- rowSums(Uc < p_c)
+  succs_W <- W - fails_W
+  posterior_argmax(fails_W, succs_W, priors, ps_vec)
+}
+
+# Helper to compute perceived type from first W years with cap (stop after 2 failures)
+perceived_from_first_W_cap <- function(W) {
+  if (W == 0L) return(rep(2L, N))
+  types_c <- sample(1:3, N, replace = TRUE, prob = c(1/3,1/3,1/3))
+  p_c <- ps_vec[types_c]
+  Fw <- integer(N); Sw <- integer(N); act <- rep(TRUE, N); fcnt <- integer(N)
+  for (t in 1:W) {
+    r <- runif(N)
+    tf <- (r < p_c) & act
+    ts <- (!tf) & act
+    Fw <- Fw + as.integer(tf)
+    Sw <- Sw + as.integer(ts)
+    fcnt <- fcnt + as.integer(tf)
+    act <- act & (fcnt < 2L)
+  }
+  posterior_argmax(Fw, Sw, priors, ps_vec)
+}
+
+# Pooled (concatenate five cohorts)
+pooled_unl <- unlist(lapply(obs_years, perceived_from_first_W_unl), use.names = FALSE)
+pooled_cap <- unlist(lapply(obs_years, perceived_from_first_W_cap), use.names = FALSE)
+
+share_pooled_unl <- prop123(pooled_unl)
+share_pooled_cap <- prop123(pooled_cap)
+
+cat("---- Pooled Waves (Unlimited) ----\n")
+cat(sprintf("Perceived High: %.3f  Med: %.3f  Low: %.3f\n\n",
+            share_pooled_unl[1], share_pooled_unl[2], share_pooled_unl[3]))
+cat("---- Pooled Waves (Cap) ----\n")
+cat(sprintf("Perceived High: %.3f  Med: %.3f  Low: %.3f\n\n",
+            share_pooled_cap[1], share_pooled_cap[2], share_pooled_cap[3]))
+
+# ----------------------- Make comparison table ------------------
+results <- data.frame(
+  scenario = c("true_distribution",
+               "posterior_unlimited",
+               "posterior_one_restart",
+               "pooled_unlimited",
+               "pooled_one_restart"),
+  high = c(1/3, share_unl[1], share_cap[1], share_pooled_unl[1], share_pooled_cap[1]),
+  med  = c(1/3, share_unl[2], share_cap[2], share_pooled_unl[2], share_pooled_cap[2]),
+  low  = c(1/3, share_unl[3], share_cap[3], share_pooled_unl[3], share_pooled_cap[3])
+)
+print(results, row.names = FALSE)
+
+# ----------------------- Plot & Save ----------------------------
+if (!requireNamespace("ggplot2", quietly = TRUE)) {
+  install.packages("ggplot2", repos = "https://cloud.r-project.org")
+}
+library(ggplot2)
+
+df_plot <- reshape2::melt(results, id.vars = "scenario",
+                          variable.name = "type", value.name = "share")
+
+p <- ggplot(df_plot, aes(x = type, y = share, fill = scenario)) +
+  geom_col(position = position_dodge(width = 0.8)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(title = "Perceived Skill Distributions Across Variants",
+       x = "Type", y = "Share of agents") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+
+ggsave("distribution_comparison.png", p, width = 9, height = 4.8, dpi = 200)
+cat('Saved plot: "distribution_comparison.png"\n')
+
+# ----------------------- Optional CSV outputs -------------------
+write_csv <- FALSE
+if (write_csv) {
+  write.csv(results, "summary_results.csv", row.names = FALSE)
+  # Optionally, write subgroup dropouts share if computed:
+  if (length(dropped_idx) > 0) {
+    drop_df <- data.frame(high = drop_share[1], med = drop_share[2], low = drop_share[3])
+    write.csv(drop_df, "dropouts_share_cap.csv", row.names = FALSE)
+  }
+  cat('Saved "summary_results.csv" and (if applicable) "dropouts_share_cap.csv"\n')
+}
+
+# ----------------------- End of script --------------------------
